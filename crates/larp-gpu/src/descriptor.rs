@@ -181,8 +181,9 @@ fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
 }
 
 /// Makes the host descriptor for what the title wrote at `handle`, if it
-/// is in a shader-visible heap.
-fn mirror(handle: u64, by: host::By) {
+/// is in a shader-visible heap. When `known` is `Some((key, view))`, avoids
+/// reconstructing `View` from `SHAPE_PAGES`/`VIEWS` if the slot still holds `key`.
+fn mirror_with(handle: u64, by: host::By, known: Option<(u64, &View)>) {
     let Some((heap, index)) = shader_slot(handle) else {
         return;
     };
@@ -191,7 +192,12 @@ fn mirror(handle: u64, by: host::By) {
     // over the waiting writes is not taken.
     if let Some(host) = heap.host.get() {
         if let Some(host) = host {
-            host.mirror_by(index, handle, by);
+            match known {
+                Some((key, view)) => host.mirror_written(index, handle, by, key, view),
+                None => {
+                    let _ = host.mirror_by(index, handle, by);
+                }
+            }
         }
         return;
     }
@@ -201,10 +207,21 @@ fn mirror(handle: u64, by: host::By) {
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
-                host.mirror_by(index, handle, by);
+                match known {
+                    Some((key, view)) => host.mirror_written(index, handle, by, key, view),
+                    None => {
+                        let _ = host.mirror_by(index, handle, by);
+                    }
+                }
             }
         }
     }
+}
+
+/// Makes the host descriptor for what the title wrote at `handle`, if it
+/// is in a shader-visible heap.
+fn mirror(handle: u64, by: host::By) {
+    mirror_with(handle, by, None);
 }
 
 /// Makes the host slot for the record at `handle` now, inside a
@@ -961,8 +978,8 @@ impl Views {
 
 /// The two words that name `view` in a record: the view itself where its
 /// kind allows ([`Views`]), else its table entry.
-fn words_for(view: View) -> [u32; 2] {
-    match &view {
+fn words_for(view: &View) -> [u32; 2] {
+    match view {
         View::Constant(address, size) => {
             if let Some(words) = constant_words(*address, *size) {
                 #[cfg(feature = "diagnostics")]
@@ -987,7 +1004,7 @@ fn words_for(view: View) -> [u32; 2] {
         }
         _ => {}
     }
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view)
+    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view.clone())
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -1198,23 +1215,23 @@ pub(crate) fn make_waiting() {
 }
 
 fn record(handle: u64, view: View) {
-    if write_record(handle, view) {
-        mirror(handle, host::By::Write);
+    if let Some(key) = write_record(handle, &view) {
+        mirror_with(handle, host::By::Write, Some((key, &view)));
     }
 }
 
-/// Writes `view`'s record at `handle` without making the host slot. False
-/// for no slot.
-fn write_record(handle: u64, view: View) -> bool {
+/// Writes `view`'s record at `handle` without making the host slot. Returns
+/// the packed `(generation << 32) | i` key, or `None` for no slot.
+fn write_record(handle: u64, view: &View) -> Option<u64> {
     if handle == 0 {
-        return false;
+        return None;
     }
     // A sampler's slot is 16 bytes; a view's 32, whose words past the
     // record carry nothing.
     let carried = (!matches!(view, View::Sampler(_) | View::ConsoleSampler(_))).then_some([0; 5]);
     let [i, generation] = words_for(view);
     write_words(handle, i, generation, carried);
-    true
+    Some(u64::from(generation) << 32 | u64::from(i))
 }
 
 /// Writes the record words of view entry `i` of `generation` at `handle`
@@ -1660,9 +1677,8 @@ pub(crate) fn write_mip_view(handle: u64, view: View) {
 /// under that lock ([`apart_from_makings`]), so a making reads both before
 /// the write or both after it.
 fn event_record(handle: u64, view: View) {
-    let host = view.clone();
-    let [i, generation] = words_for(view);
-    let carried = stage::carry(&host, i, generation);
+    let [i, generation] = words_for(&view);
+    let carried = stage::carry(&view, i, generation);
     #[cfg(feature = "diagnostics")]
     RECORDS[EVENT_WRITES].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     apart_from_makings(handle, || {
@@ -1720,10 +1736,10 @@ fn placed_record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
-    let host = view.clone();
-    let [i, generation] = words_for(view);
-    let carried = stage::carry(&host, i, generation);
+    let [i, generation] = words_for(&view);
+    let carried = stage::carry(&view, i, generation);
     write_words(handle, i, generation, Some(carried));
+    let key = u64::from(generation) << 32 | u64::from(i);
     // With the padding normalized ([`normalize_placed_desc`]) a view of a
     // texture placed where one of the same shape was gets the record that
     // view had, so the slot would be taken for unchanged and keep the old
@@ -1734,10 +1750,10 @@ fn placed_record(handle: u64, view: View) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
     {
-        host.remake(index, handle, host::By::Write);
+        host.remake_written(index, handle, host::By::Write, key, &view);
         return;
     }
-    mirror(handle, host::By::Write);
+    mirror_with(handle, host::By::Write, Some((key, &view)));
 }
 
 /// Device method.
@@ -1770,8 +1786,18 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
             // SAFETY: both ranges are descriptor slots the title owns.
             unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
         }
-        for i in 0..u64::from(count) {
-            mirror(dst + i * step, host::By::Write);
+        if count > 1
+            && let Some((heap, base_index)) = shader_slot(dst)
+            && dst + len <= heap.end()
+            && let Some(Some(host)) = heap.host.get()
+        {
+            for i in 0..count {
+                let _ = host.mirror_by(base_index + i, dst + u64::from(i) * step, host::By::Write);
+            }
+        } else {
+            for i in 0..u64::from(count) {
+                mirror(dst + i * step, host::By::Write);
+            }
         }
         // The only writes into the title's persistent tables.
         if kind == VIEWS_KIND {

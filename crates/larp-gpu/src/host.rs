@@ -3637,8 +3637,6 @@ pub(crate) struct HostList {
     /// is opened again, given back ([`HostList::release`]) or dropped. The
     /// list's is `None` once given back: it holds nothing to run then.
     leases: Mutex<[Option<crate::allocators::Lease>; 3]>,
-    /// The pipelines the list binds, for reports of slow submissions.
-    pipelines: Mutex<std::collections::BTreeSet<String>>,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
@@ -5136,6 +5134,10 @@ struct Deferred {
     /// The objects of `kept`, by interface pointer: each is kept once
     /// however often the list's commands name it.
     kept_ids: FastSet<usize>,
+    /// Pipeline names bound on this list, recorded cheaply (once per unique PSO
+    /// via `keep_pipeline`, or by layer helpers via `used_pipeline`) and
+    /// deduplicated only on rare slow/crash/diagnostic reports.
+    pipelines: Vec<std::sync::Arc<str>>,
     /// Host copies whose card buffer is the layer's that the list's commands
     /// read or write, each once, by pointer ([`HostList::hold_copy`]).
     copies_held: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
@@ -5216,6 +5218,7 @@ impl Deferred {
             upload_bytes,
             kept,
             kept_ids,
+            pipelines,
             copies_held,
             held,
             refreshed,
@@ -5243,6 +5246,7 @@ impl Deferred {
         *upload_bytes = 0;
         kept.reuse();
         kept_ids.reuse();
+        pipelines.reuse();
         copies_held.reuse();
         held.reuse();
         refreshed.reuse();
@@ -6960,7 +6964,7 @@ fn say_blocked_copy(list: &HostList, dst: usize, src: usize, len: usize, by_copy
         .filter(|&&(_, a, b)| a < src + len && src < b || a < dst + len && dst < b)
         .map(|&(o, a, b)| format!("{a:#x}..{b:#x} by {o:#x}"))
         .collect();
-    let pipelines: Vec<String> = list.pipelines.lock().unwrap_or_else(|e| e.into_inner()).iter().take(4).cloned().collect();
+    let pipelines: Vec<String> = list.pipeline_names().into_iter().take(4).collect();
     tracing::debug!(
         dst = format_args!("{dst:#x}"),
         src = format_args!("{src:#x}"),
@@ -8244,7 +8248,6 @@ impl Host {
                 prelude,
                 behind: OnceLock::new(),
                 leases: Mutex::new([lease, None, None]),
-                pipelines: Mutex::default(),
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
@@ -11758,7 +11761,7 @@ impl Host {
                             let held = if timing_on() { &runs[i..=i] } else { &runs[..] };
                             tracing::warn!(lists = held.len(), submission = this_submission, "host submission: not finished after 5 s; its lists follow");
                             for (n, run) in held.iter().enumerate() {
-                                let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                let pipelines = run.pipeline_names();
                                 let notes = run.notes.lock().unwrap_or_else(|e| e.into_inner());
                                 tracing::warn!("  unfinished list {n}: {} commands, pipelines {pipelines:?}", notes.len());
                                 // (all of them: the one the card stopped in may be the
@@ -11844,7 +11847,7 @@ impl Host {
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
             let pipelines: std::collections::BTreeSet<String> = runs
                 .iter()
-                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                .flat_map(|l| l.pipeline_names())
                 .collect();
             let text = format!("{} lists, pipelines {pipelines:?}", runs.len());
             text.chars().take(1200).collect()
@@ -11853,7 +11856,7 @@ impl Host {
         if gpu > std::time::Duration::from_millis(250) {
             let pipelines: std::collections::BTreeSet<String> = runs
                 .iter()
-                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                .flat_map(|l| l.pipeline_names())
                 .collect();
             tracing::warn!(ms = gpu.as_millis(), lists = runs.len(), ?pipelines, "host submission: slow, over 250 ms");
         }
@@ -11862,7 +11865,7 @@ impl Host {
             // Flights sent ahead were settled before this submission was
             // sent: the card stood in one of these lists.
             for (n, run) in runs.iter().enumerate() {
-                let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let pipelines = run.pipeline_names();
                 tracing::error!("the submission at the removal, list {n} of {}: pipelines {pipelines:?}", runs.len());
             }
             fail(format_args!(
@@ -12042,7 +12045,7 @@ impl Host {
                     if done > 0 {
                         text.push_str(&in_flight(history, &markers, done as usize));
                     } else if let Some(r) = run {
-                        let pipelines = r.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+                        let pipelines = r.pipeline_names();
                         text.push_str(&format!(", its pipelines {pipelines:?}"));
                     }
                 }
@@ -12380,7 +12383,6 @@ impl HostList {
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
-        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.rt_read.store(false, Ordering::Relaxed);
         self.rt_write.store(false, Ordering::Relaxed);
@@ -12961,12 +12963,19 @@ impl HostList {
             && self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
-    /// Notes a pipeline the list binds.
+    /// Notes a layer-owned pipeline pass name on this list (for slow/crash
+    /// reports). Title pipeline binds use [`Self::keep_pipeline`] instead.
     pub(crate) fn used_pipeline(&self, name: &str) {
-        let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-        if !pipelines.contains(name) {
-            pipelines.insert(name.to_owned());
-        }
+        self.deferred().pipelines.push(std::sync::Arc::from(name));
+    }
+
+    /// Unique sorted pipeline names bound on this list (cold diagnostic/error path).
+    pub(crate) fn pipeline_names(&self) -> std::collections::BTreeSet<String> {
+        self.deferred()
+            .pipelines
+            .iter()
+            .map(|s| s.as_ref().to_owned())
+            .collect()
     }
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
@@ -13664,6 +13673,29 @@ impl HostList {
         // every change of pipeline, and one hold keeps them.
         if deferred.kept_ids.insert(object.as_raw() as usize)
             && let Ok(object) = object.cast::<windows::core::IUnknown>()
+        {
+            deferred.kept.push(object);
+        }
+    }
+
+    /// Keeps a pipeline state + root signature alive until the list is reset
+    /// under a single lock acquisition, and records `name` once per unique PSO
+    /// without extra locking or heap `String` allocation.
+    pub(crate) fn keep_pipeline(
+        &self,
+        pso: &impl Interface,
+        root: &impl Interface,
+        name: &std::sync::Arc<str>,
+    ) {
+        let mut deferred = self.deferred();
+        if deferred.kept_ids.insert(pso.as_raw() as usize) {
+            deferred.pipelines.push(std::sync::Arc::clone(name));
+            if let Ok(object) = pso.cast::<windows::core::IUnknown>() {
+                deferred.kept.push(object);
+            }
+        }
+        if deferred.kept_ids.insert(root.as_raw() as usize)
+            && let Ok(object) = root.cast::<windows::core::IUnknown>()
         {
             deferred.kept.push(object);
         }
@@ -14411,7 +14443,7 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
         let _ = (i, noted);
         for (k, &n) in f.order.iter().enumerate() {
             let Some(list) = f.lists.get(n).map(crate::list::Detached::host) else { continue };
-            let pipelines = list.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let pipelines = list.pipeline_names();
             #[cfg(feature = "diagnostics")]
             let notes = list.notes.lock().unwrap_or_else(|e| e.into_inner());
             #[cfg(feature = "diagnostics")]
@@ -20119,7 +20151,6 @@ pub(crate) mod pix_test_support {
             prelude: OnceLock::new(),
             behind: OnceLock::new(),
             leases: Mutex::new([None, None, None]),
-            pipelines: Mutex::default(),
             budget: OnceLock::new(),
             card_budget: OnceLock::new(),
             indirect_args: Mutex::default(),
@@ -20457,5 +20488,20 @@ mod graphics_queue_lock_tests {
         }
         assert_eq!(overlap.load(Ordering::Relaxed), 0);
         assert_eq!(compute_done.load(Ordering::Relaxed), 2000);
+    }
+
+    #[test]
+    fn deferred_pipelines_deduplicate_sorted_and_clear() {
+        let mut deferred = super::Deferred::default();
+        let a: std::sync::Arc<str> = std::sync::Arc::from("ps_b");
+        let b: std::sync::Arc<str> = std::sync::Arc::from("ps_a");
+        deferred.pipelines.push(std::sync::Arc::clone(&a));
+        deferred.pipelines.push(std::sync::Arc::clone(&b));
+        deferred.pipelines.push(std::sync::Arc::clone(&a));
+        let names: std::collections::BTreeSet<String> =
+            deferred.pipelines.iter().map(|s| s.as_ref().to_owned()).collect();
+        assert_eq!(names.into_iter().collect::<Vec<_>>(), vec!["ps_a", "ps_b"]);
+        deferred.clear();
+        assert!(deferred.pipelines.is_empty());
     }
 }
