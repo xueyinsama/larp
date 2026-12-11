@@ -3922,9 +3922,18 @@ fn placed_texture_with(view: &View, making: bool) -> Option<View> {
 ///   texture, which ends the views of it (`super::stage::forgot`; the
 ///   textures made for placed views are kept for the run).
 pub(crate) struct TextureUse {
+    /// Resolved title resource (`View::Shader(r, _)` / `View::Unordered(r, ..)`
+    /// after applying `placed`; 0 for a raw `View::Placed`), cached directly so
+    /// `draw::readable` never reads `Kept::view`.
+    pub(crate) resource: usize,
+    /// True when the resolved view is `View::Unordered`, false for `View::Shader`.
+    pub(crate) unordered: bool,
+    /// Whether `placed_texture(view)` produced a placed view.
+    pub(crate) is_placed: bool,
     /// A view the title placed, as a view of the texture made for its
     /// memory or cast over it ([`placed_texture`]); none for any other view.
-    pub(crate) placed: Option<View>,
+    /// Boxed so `TextureUse` stays compact (~56 B) instead of inlining a 132 B `View`.
+    pub(crate) placed: Option<Box<View>>,
     /// The host side of the view (as placed).
     pub(crate) side: TextureSide,
 }
@@ -3994,18 +4003,15 @@ pub(crate) fn texture_use(view: &View) -> Option<TextureUse> {
     const BUFFER: u32 = 1;
     let placed = placed_texture(view);
     let shown = placed.as_ref().unwrap_or(view);
-    let texture = match shown {
-        View::Shader(r, _) | View::Unordered(r, ..) => {
-            *r != 0 && crate::resource::buffer_bytes(*r as crate::object::This).is_none()
-        }
-        View::Placed(false, resource, _) => resource[0] != BUFFER,
-        _ => false,
+    let (resource, unordered) = match shown {
+        View::Shader(r, _) if *r != 0 && crate::resource::buffer_bytes(*r as crate::object::This).is_none() => (*r, false),
+        View::Unordered(r, ..) if *r != 0 && crate::resource::buffer_bytes(*r as crate::object::This).is_none() => (*r, true),
+        View::Placed(false, res, _) if res[0] != BUFFER => (0, false),
+        _ => return None,
     };
-    if !texture {
-        return None;
-    }
-    let side = TextureSide::of(shown, placed.is_some());
-    Some(TextureUse { placed, side })
+    let is_placed = placed.is_some();
+    let side = TextureSide::of(shown, is_placed);
+    Some(TextureUse { resource, unordered, is_placed, placed: placed.map(Box::new), side })
 }
 
 /// Diagnostics builds: at every use of a

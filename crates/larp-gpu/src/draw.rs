@@ -1102,7 +1102,7 @@ const LASTS_SHIFT: u32 = 27;
 /// an open lock the list must note, `crate::bufobj::opened`); while the
 /// list stands (a copy whose card buffer is the layer's, held by the list;
 /// a constant view's place; the null slot).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 enum Lasts {
     Counts = 0,
@@ -1296,6 +1296,33 @@ impl Steady {
             Steady::Object => Lasts::Opening,
         }
     }
+
+    /// Result that `Seen::ready(list, n, kind, texture)` would return
+    /// immediately after `Seen::made_ready(list, n, self)` on a slot that was
+    /// not yet ready for `(kind, texture)`.
+    #[inline(always)]
+    fn satisfies(self, kind: ResourceType, texture: bool) -> Option<Lasts> {
+        if texture {
+            if kind == ResourceType::Srv && matches!(self, Steady::Texture | Steady::Any) {
+                Some(Lasts::Counts)
+            } else {
+                None
+            }
+        } else if kind == ResourceType::Uav {
+            match self {
+                Steady::Held { writes: true } => Some(Lasts::List),
+                Steady::Any => Some(Lasts::Counts),
+                _ => None,
+            }
+        } else {
+            match self {
+                Steady::Held { .. } => Some(Lasts::List),
+                Steady::Object => Some(Lasts::Opening),
+                Steady::Read | Steady::Any => Some(Lasts::Counts),
+                Steady::Texture => None,
+            }
+        }
+    }
 }
 
 impl Seen {
@@ -1335,17 +1362,22 @@ impl Seen {
 
     /// Whether slot `n`'s view was made readable for a use of `kind` in
     /// `list`, with nothing left to do now, and how long that stands;
-    /// `texture`: it views a texture.
+    /// `texture`: it views a texture. Checks list atomics lazily only when
+    /// the corresponding bit is actually set.
+    #[inline]
     fn ready(&mut self, list: &HostList, n: usize, kind: ResourceType, texture: bool) -> Option<Lasts> {
         if texture {
-            (kind == ResourceType::Srv && {
-                self.textures_now(list);
-                self.texture.test(n)
-            })
-            .then_some(Lasts::Counts)
+            if kind != ResourceType::Srv || !self.texture.test(n) {
+                return None;
+            }
+            self.textures_now(list);
+            self.texture.test(n).then_some(Lasts::Counts)
         } else if kind == ResourceType::Uav {
             if self.owned_write.test(n) {
                 return Some(Lasts::List);
+            }
+            if !self.write.test(n) {
+                return None;
             }
             self.refreshes_now(list);
             self.write.test(n).then_some(Lasts::Counts)
@@ -1356,12 +1388,16 @@ impl Seen {
             if self.object_read.test(n) {
                 return Some(Lasts::Opening);
             }
+            if !self.read.test(n) {
+                return None;
+            }
             self.refreshes_now(list);
             self.read.test(n).then_some(Lasts::Counts)
         }
     }
 
     /// Slot `n`'s view was made readable in `list`, `steady` so.
+    #[inline]
     fn made_ready(&mut self, list: &HostList, n: usize, steady: Steady) {
         match steady {
             Steady::Held { writes } => {
@@ -1371,15 +1407,17 @@ impl Seen {
                 }
             }
             Steady::Object => self.object_read.set(n),
-            Steady::Read | Steady::Any => {
+            Steady::Read => {
                 self.refreshes_now(list);
                 self.read.set(n);
-                if matches!(steady, Steady::Any) {
-                    // (A view of nothing is a texture view to `quick` too.)
-                    self.textures_now(list);
-                    self.write.set(n);
-                    self.texture.set(n);
-                }
+            }
+            Steady::Any => {
+                self.refreshes_now(list);
+                // (A view of nothing is a texture view to `quick` too.)
+                self.textures_now(list);
+                self.read.set(n);
+                self.write.set(n);
+                self.texture.set(n);
             }
             Steady::Texture => {
                 self.textures_now(list);
@@ -5543,6 +5581,7 @@ impl State {
         let host = heap.host()?;
         let heap_key = std::ptr::from_ref(heap) as usize;
         let staged_here = crate::descriptor::stage::region_in(&host.heap);
+        let staged_bounds = staged_here.then(crate::descriptor::stage::region_bounds).flatten();
         // Live from here, before any look at a staged view
         // (`crate::descriptor::stage::Live`): what the lists name and made
         // readable stands while the state stays live.
@@ -5628,7 +5667,7 @@ impl State {
             let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
             let lent = self.lent.take().unwrap_or_default();
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
-            let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
+            let stood = self.stand(list, host, heap, heap_key, staged_here, staged_bounds, (table, first, described), now, reads, &mut built);
             self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
             stood?;
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
@@ -5820,6 +5859,7 @@ impl State {
         heap: &crate::descriptor::Heap,
         heap_key: usize,
         staged_here: bool,
+        staged_bounds: Option<(u32, u32)>,
         (table, first, described): (u64, u32, Described),
         now: Counts,
         reads: Reads<'_>,
@@ -5955,7 +5995,7 @@ impl State {
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                     }
                     None => {
-                        self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(e), reads.has(k), kept)?
+                        self.list_entry(list, title(k), host, heap_key, staged_here, staged_bounds, handle(k), entry_kind(e), reads.has(k), kept)?
                     }
                 };
                 changed |= entry.word != built.words[k as usize];
@@ -6003,7 +6043,7 @@ impl State {
                     own => Some((own, table_word_slot(*word))),
                 };
                 let entry =
-                    self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(*e), reads.has(k), kept);
+                    self.list_entry(list, title(k), host, heap_key, staged_here, staged_bounds, handle(k), entry_kind(*e), reads.has(k), kept);
                 let Some(entry) = entry else {
                     built.made = false;
                     return None;
@@ -6113,7 +6153,7 @@ impl State {
         let found = if was_bytes {
             bytes_word(list, host, handle)
         } else {
-            self.list_entry(list, title, host, heap_key, staged_here, handle, entry_kind(old), false, None)
+            self.list_entry(list, title, host, heap_key, staged_here, None, handle, entry_kind(old), false, None)
                 .filter(|e| e.own == Own::of(old))
                 .map(|e| e.word)
         };
@@ -6174,19 +6214,19 @@ impl State {
         };
         if let Some(slot) = slot
             && let Some(r) = crate::descriptor::staged_record(handle)
-            && let Some(q) = stage::quick(&r)
-            && q.index == slot
+            && let Some(probe) = stage::probe(&r)
+            && probe.quick.index == slot
             && let Some(n) = stage::numbered(slot)
         {
             if self.seen.named.test(n)
-                && let Some(lasts) = self.seen.ready(list, n, kind, q.texture)
+                && let Some(lasts) = self.seen.ready(list, n, kind, probe.quick.texture)
             {
                 #[cfg(feature = "diagnostics")]
-                self.repeat_checked(list, &r, !q.texture);
+                self.repeat_checked(list, &r, !probe.quick.texture);
                 count_view(Sight::Repeat);
                 return Some(lasts);
             }
-            if let Some(taken) = stage::find(&r, &self.live)
+            if let Some(taken) = stage::finish_find(&probe, &self.live)
                 && taken.index() == slot
             {
                 return match readable(list, kind, taken.view(), Some(&taken)) {
@@ -6305,6 +6345,7 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         heap_key: usize,
         staged_here: bool,
+        staged_bounds: Option<(u32, u32)>,
         handle: u64,
         kind: ResourceType,
         read: bool,
@@ -6338,24 +6379,35 @@ impl State {
             return Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None });
         }
         let record = crate::descriptor::staged_record(handle);
-        // Named by the list already, with nothing left to make readable (or
-        // nothing to make readable now: the stage does not read it).
-        if staged_here
-            && let Some(r) = &record
-            && let Some(q) = stage::quick(r)
-            && let Some(n) = stage::numbered(q.index)
+        let numbered = |index: u32| -> Option<usize> {
+            match staged_bounds {
+                Some((base, slots)) => index.checked_sub(base).filter(|&n| n < slots).map(|n| n as usize),
+                None => stage::numbered(index),
+            }
+        };
+        // Single-pass probe: resolves `carried_check` + `TABLE`/`PLACED_TABLE`
+        // once and reuses the resolved handle on a `Seen` miss via `finish_take`.
+        let probed = if staged_here {
+            record.as_ref().and_then(stage::probe)
+        } else {
+            None
+        };
+        if let Some(probe) = &probed
+            && let Some(n) = numbered(probe.quick.index)
             && self.seen.named.test(n)
         {
-            let ready = self.seen.ready(list, n, kind, q.texture);
+            let ready = self.seen.ready(list, n, kind, probe.quick.texture);
             if ready.is_some() || !read {
                 #[cfg(feature = "diagnostics")]
-                self.repeat_checked(list, r, read && !q.texture);
-                count_view(if q.carried { Sight::Carried } else { Sight::Table });
+                if let Some(r) = &record {
+                    self.repeat_checked(list, r, read && !probe.quick.texture);
+                }
+                count_view(if probe.quick.carried { Sight::Carried } else { Sight::Table });
                 count_view(Sight::Repeat);
                 count(staged_kind);
                 as_constants();
                 let lasts = ready.unwrap_or(Lasts::Counts);
-                return Some(Entry { word: pack_table_word(q.index, host), owed: ready.is_none(), lasts, own: Own::None });
+                return Some(Entry { word: pack_table_word(probe.quick.index, host), owed: ready.is_none(), lasts, own: Own::None });
             }
         }
         // What follows a view's slot: its memory made readable if the stage
@@ -6374,7 +6426,11 @@ impl State {
             }
         };
         let view = match record {
-            Some(r) if staged_here => match stage::take(&r, &self.live) {
+            Some(r) if staged_here => match probed
+                .as_ref()
+                .and_then(|p| stage::finish_take(p, &self.live))
+                .map_or_else(|| stage::take(&r, &self.live), Got::Staged)
+            {
                 Got::Staged(taken) => {
                     // What its making noted (a structured view read raw).
                     #[cfg(feature = "diagnostics")]
@@ -6386,7 +6442,7 @@ impl State {
                         crate::nullviews::note(crate::nullviews::buffer_why(why), 0, 0, taken.view());
                     }
                     let index = taken.index();
-                    let n = stage::numbered(index);
+                    let n = numbered(index);
                     count_view(match (taken.made, taken.found) {
                         (true, _) => Sight::Made,
                         (false, Found::Table) => Sight::Table,
@@ -6402,19 +6458,20 @@ impl State {
                             }
                         }
                     }
-                    let texture = crate::descriptor::host::is_texture_view(taken.view());
+                    let texture = taken.is_texture();
                     // (A view whose making noted something is made
                     // readable at every use: the note is counted so.)
-                    if !n.is_some_and(|n| self.seen.ready(list, n, kind, texture).is_some())
+                    let mut ready = n.and_then(|n| self.seen.ready(list, n, kind, texture));
+                    if ready.is_none()
                         && let Some(steady) = after(taken.view(), Some(&taken))
                         && let Some(n) = n
                         && why == 0
                     {
                         self.seen.made_ready(list, n, steady);
+                        ready = steady.satisfies(kind, texture);
                     }
                     // Owed at its next read unless the list's bits say the
                     // slot is ready for the kind.
-                    let ready = n.and_then(|n| self.seen.ready(list, n, kind, texture));
                     count(staged_kind);
                     as_constants();
                     let lasts = ready.unwrap_or(Lasts::Counts);
@@ -7640,7 +7697,7 @@ fn readable(
     let mut found = drawstat::OTHER;
     const UNORDERED_ACCESS: u32 = 0x8;
     // A view of nothing: nothing to make readable, now or later.
-    if crate::descriptor::stage::of_nothing(view) {
+    if staged.map_or_else(|| crate::descriptor::stage::of_nothing(view), crate::descriptor::stage::Taken::of_nothing) {
         #[cfg(feature = "diagnostics")]
         drawstat::add(found, 1);
         return Some(Steady::Any);
@@ -7654,21 +7711,37 @@ fn readable(
         drawstat::add(drawstat::TEXTURE_KEPT, 1);
         texture_check::compare(view, kept);
     }
-    let fresh_placed;
-    let placed = match kept {
-        Some(kept) => kept.placed.as_ref(),
-        None => {
-            fresh_placed = crate::descriptor::host::placed_texture(view);
-            fresh_placed.as_ref()
-        }
-    };
-    let view = placed.unwrap_or(view);
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
+    #[cfg(not(feature = "diagnostics"))]
+    let staged_copy = staged.and_then(crate::descriptor::stage::Taken::resolved);
+    #[cfg(feature = "diagnostics")]
+    let staged_copy = staged.and_then(crate::descriptor::stage::Taken::answer);
+    // Fast path for staged buffer views: avoids `placed_texture` + cold `View`
+    // read + redundant `TextureSide::of` (`resource::host_side`/`alias_of`) on
+    // object-backed buffers (a buffer resource never has a host texture).
+    let fresh_placed;
+    let placed;
+    let view = if let Some(kept) = kept {
+        placed = kept.placed.as_deref();
+        placed.unwrap_or(view)
+    } else if staged_copy.is_some() {
+        placed = None;
+        view
+    } else {
+        fresh_placed = crate::descriptor::host::placed_texture(view);
+        placed = fresh_placed.as_ref();
+        placed.unwrap_or(view)
+    };
     let fresh;
-    let copy = match staged.and_then(crate::descriptor::stage::Taken::answer) {
+    let copy = match staged_copy {
+        #[cfg(not(feature = "diagnostics"))]
+        Some(resolved) => {
+            resolved.0.used_again();
+            Some(resolved)
+        }
+        #[cfg(feature = "diagnostics")]
         Some((resolved, _stamp, _range)) => {
-            #[cfg(feature = "diagnostics")]
             {
                 drawstat::add(drawstat::RESOLVED_STAGED, 1);
                 let (shadow, address, len) = resolved;
@@ -7748,6 +7821,12 @@ fn readable(
                 }
             }
         }
+        // A buffer view never has a host texture (`resource::hosted` returns
+        // `None` for `BUFFER`), so return immediately without falling through
+        // to `TextureSide::of`.
+        #[cfg(feature = "diagnostics")]
+        drawstat::add(found, 1);
+        return steady;
     }
     #[cfg(feature = "diagnostics")]
     if found == drawstat::OTHER && view.is_buffer() {
@@ -7756,19 +7835,27 @@ fn readable(
     // A texture view's host side, asked by the uses below that read it
     // (`crate::descriptor::host::TextureSide`) unless it was kept.
     let mut asked = None;
-    match (view, kind) {
-        (View::Shader(resource, _), ResourceType::Srv) => {
+    let tex_target: Option<(usize, bool, bool)> = match kept {
+        Some(kept) => (kept.resource != 0).then_some((kept.resource, kept.unordered, kept.is_placed)),
+        None => match view {
+            View::Shader(resource, _) => Some((*resource, false, placed.is_some())),
+            View::Unordered(resource, _, _) => Some((*resource, true, placed.is_some())),
+            _ => None,
+        },
+    };
+    match (tex_target, kind) {
+        (Some((resource, false, is_placed)), ResourceType::Srv) => {
             #[cfg(feature = "diagnostics")]
             if found == drawstat::OTHER {
                 found = drawstat::TEXTURE;
             }
-            let this = *resource as This;
+            let this = resource as This;
             // Its host side: whether it is a view the title placed in
             // another format that is a view of the texture the host writes
             // there (`crate::formatviews`), its host copy, and an alias.
             let side = match kept {
                 Some(kept) => &kept.side,
-                None => &*asked.insert(crate::descriptor::host::TextureSide::of(view, placed.is_some())),
+                None => &*asked.insert(crate::descriptor::host::TextureSide::of(view, is_placed)),
             };
             #[cfg(feature = "diagnostics")]
             drawstat::add(drawstat::TEXTURE_RESOLVED, u64::from(side.copy.is_some()));
@@ -7792,7 +7879,7 @@ fn readable(
                 // also writes it (`CS_ScreenProbes_PrefilterRadianceMips`):
                 // the command's use of it is the write, as the console
                 // reads the memory as it is.
-                let written_here = side.cast && CAST_USE.with_borrow_mut(|c| c.read(*resource));
+                let written_here = side.cast && CAST_USE.with_borrow_mut(|c| c.read(resource));
                 if !written_here {
                     const SHADER_READ: u32 = 0x40 | 0x80;
                     list.uses(this, copy, SHADER_READ);
@@ -7802,7 +7889,7 @@ fn readable(
                 // an alias's copy, and a depth texture (a draw between may
                 // write it) are asked at every use.
                 const DEPTH_STENCIL: u32 = 0x2;
-                if placed.is_none() && alias.is_none() && copy.flags() & DEPTH_STENCIL == 0 {
+                if !is_placed && alias.is_none() && copy.flags() & DEPTH_STENCIL == 0 {
                     steady = Some(Steady::Texture);
                 }
             }
@@ -7810,7 +7897,7 @@ fn readable(
             if let Some(copy) = &side.copy {
                 // SAFETY: a live resource.
                 let d = unsafe { copy.texture.GetDesc() };
-                crate::skinstat::read(*resource as usize, &d);
+                crate::skinstat::read(resource, &d);
                 if d.Flags.0 & 7 == 0 {
                     tracing::trace!(
                         resource = format_args!("{resource:#x}"),
@@ -7820,34 +7907,34 @@ fn readable(
                 }
             }
         }
-        (View::Unordered(resource, _, _), ResourceType::Uav) => {
+        (Some((resource, true, is_placed)), ResourceType::Uav) => {
             #[cfg(feature = "diagnostics")]
             if found == drawstat::OTHER {
                 found = drawstat::TEXTURE_UNORDERED;
             }
             #[cfg(feature = "diagnostics")]
-            crate::capture::note_target(*resource as This);
+            crate::capture::note_target(resource as This);
             // Its host side: its host copy and a depth texture's twin.
             let side = match kept {
                 Some(kept) => &kept.side,
-                None => &*asked.insert(crate::descriptor::host::TextureSide::of(view, placed.is_some())),
+                None => &*asked.insert(crate::descriptor::host::TextureSide::of(view, is_placed)),
             };
             #[cfg(feature = "diagnostics")]
             if let Some(copy) = &side.copy {
                 drawstat::add(drawstat::TEXTURE_RESOLVED, 1);
                 // SAFETY: a live resource.
                 let d = unsafe { copy.texture.GetDesc() };
-                crate::skinstat::written(*resource as usize, &d);
+                crate::skinstat::written(resource, &d);
             }
             if let Some(copy) = &side.copy {
-                list.uses(*resource as This, copy, UNORDERED_ACCESS);
+                list.uses(resource as This, copy, UNORDERED_ACCESS);
                 match &side.twin {
                     // Unordered access to a depth texture is its colour
                     // twin's, which holds what the texture does from the
                     // title's barrier into that layout on
                     // (`HostList::twin_in`).
                     Some(twin) => list.holds_twin(twin),
-                    None => CAST_USE.with_borrow_mut(|c| c.wrote(*resource)),
+                    None => CAST_USE.with_borrow_mut(|c| c.wrote(resource)),
                 }
             }
         }
@@ -8939,5 +9026,58 @@ mod table_word_tests {
 
         // A table containing only shift-0 slots and BYTES_IN_HEAP words reports no packed shifts.
         assert!(!has_packed_shift(&[0, 123, 999_999, heap_word]));
+    }
+
+    #[test]
+    fn steady_satisfies_matches_seen_bitset_rules() {
+        use super::{Lasts, ResourceType, Seen, Steady};
+        let steadies = [
+            Steady::Read,
+            Steady::Any,
+            Steady::Held { writes: false },
+            Steady::Held { writes: true },
+            Steady::Object,
+            Steady::Texture,
+        ];
+        let kinds = [ResourceType::Srv, ResourceType::Uav, ResourceType::Cbv];
+        for steady in steadies {
+            for kind in kinds {
+                for texture in [false, true] {
+                    let mut s = Seen::default();
+                    match steady {
+                        Steady::Held { writes } => {
+                            s.owned_read.set(7);
+                            if writes {
+                                s.owned_write.set(7);
+                            }
+                        }
+                        Steady::Object => s.object_read.set(7),
+                        Steady::Read => s.read.set(7),
+                        Steady::Any => {
+                            s.read.set(7);
+                            s.write.set(7);
+                            s.texture.set(7);
+                        }
+                        Steady::Texture => s.texture.set(7),
+                    }
+                    let expected = if texture {
+                        (kind == ResourceType::Srv && s.texture.test(7)).then_some(Lasts::Counts)
+                    } else if kind == ResourceType::Uav {
+                        if s.owned_write.test(7) {
+                            Some(Lasts::List)
+                        } else {
+                            s.write.test(7).then_some(Lasts::Counts)
+                        }
+                    } else if s.owned_read.test(7) {
+                        Some(Lasts::List)
+                    } else if s.object_read.test(7) {
+                        Some(Lasts::Opening)
+                    } else {
+                        s.read.test(7).then_some(Lasts::Counts)
+                    };
+                    assert_eq!(steady.satisfies(kind, texture), expected);
+                }
+            }
+        }
     }
 }
