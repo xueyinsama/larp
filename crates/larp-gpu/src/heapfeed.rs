@@ -952,6 +952,20 @@ pub(crate) fn copy_holding(at: u64, len: u64) -> Option<&'static Arc<Shadow>> {
     FED.get()
 }
 
+/// Snapshot of the fed heap's immutable `[start, end)` title range and its
+/// `'static` shadow copy once initialized. Callers may cache this per-`State`
+/// to avoid repeating atomic loads on every descriptor table entry.
+#[inline]
+pub(crate) fn fed_range() -> Option<(u64, u64, &'static Arc<Shadow>)> {
+    let end = RANGE[1].load(Ordering::Acquire);
+    if end == 0 {
+        return None;
+    }
+    let start = RANGE[0].load(Ordering::Acquire);
+    let fed = FED.get()?;
+    Some((start, end, fed))
+}
+
 /// The card buffer, with the title range it is of (start, bytes), once it
 /// is made. Lock-free: `fill` initializes [`FED`] and `RANGE[0]` before
 /// releasing `RANGE[1]`.

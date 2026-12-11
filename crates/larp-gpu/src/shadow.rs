@@ -2349,6 +2349,7 @@ impl Shadow {
     }
 
     /// Whether this is the fed heap ([`Shadow::fed_copy`]).
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) fn fed(&self) -> bool {
         self.fed
     }

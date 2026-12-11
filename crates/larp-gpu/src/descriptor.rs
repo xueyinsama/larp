@@ -1345,8 +1345,20 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     }
 }
 
+/// Reads the 8 words (32 bytes) of a freshly filled transient descriptor table
+/// entry without the `STRIPE` seqlock: transient tables are filled whole by the
+/// recording thread immediately before binding and never written concurrently
+/// (`crate::tablefill`).
+#[inline]
+pub(crate) fn read_words_transient(handle: u64) -> [u32; 8] {
+    // SAFETY: the handle is a 32-byte descriptor slot in the bound view heap
+    // filled by the current thread just before this bind.
+    unsafe { (handle as *const [u32; 8]).read_unaligned() }
+}
+
 /// The first `N` words at `handle`: at a 16-byte boundary (a slot of the
 /// title's heaps) by 16-byte loads, each one access.
+#[inline(always)]
 fn read_words<const N: usize>(handle: u64) -> [u32; N] {
     #[cfg(target_arch = "x86_64")]
     if handle.is_multiple_of(16) {
@@ -1534,6 +1546,17 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     view_at(i, generation)
 }
 
+/// The view named by already-read 32-byte record `words`, without re-reading
+/// title memory or taking `STRIPE` again.
+#[inline]
+pub(crate) fn view_from_words(words: [u32; 8]) -> Option<View> {
+    let [tag, i, generation, ..] = words;
+    if tag != VIEW_TAG {
+        return None;
+    }
+    view_at(i, generation)
+}
+
 /// The address in the record words `i` and `generation`, if they name a
 /// view of placed memory whole ([`placed_words`]).
 pub(crate) fn placed_address(i: u32, generation: u32) -> Option<u64> {
@@ -1556,14 +1579,22 @@ pub(crate) struct Record {
     pub(crate) carried: [u32; 5],
 }
 
+/// Parses already-read 32-byte record `words` into a staged [`Record`],
+/// returning `None` if it is not a view record or is a constant buffer view.
+#[inline]
+pub(crate) fn staged_record_from_words(words: [u32; 8]) -> Option<Record> {
+    let [tag, i, generation, a, b, c, d, e] = words;
+    (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT)
+        .then_some(Record { i, generation, carried: [a, b, c, d, e] })
+}
+
 /// The record at `handle` (a slot of a view heap), if it names a view that
 /// is no constant buffer view (those name host memory of the draw's own):
 /// what a staged view is found by (`stage`).
 pub(crate) fn staged_record(handle: u64) -> Option<Record> {
     // (The handle is a view's descriptor slot the title passes back, 32
     // bytes.)
-    let [tag, i, generation, a, b, c, d, e] = read_record::<8>(handle);
-    (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
+    staged_record_from_words(read_record::<8>(handle))
 }
 
 /// A description of `N` words, if the title passes one.
@@ -2016,5 +2047,35 @@ mod tests {
         assert_eq!(norm_uav[10], uav[10]);
         assert_eq!(norm_uav[11], uav[11]);
         assert_eq!(&norm_uav[12..], &[0; 4]);
+    }
+
+    #[test]
+    fn words_helpers_match_read_record_parsers() {
+        use super::*;
+        // 1) Non-VIEW_TAG record returns None from both helpers.
+        let blank = [0u32; 8];
+        assert!(staged_record_from_words(blank).is_none());
+        assert!(view_from_words(blank).is_none());
+
+        // 2) Constant view record: excluded from staged_record_from_words,
+        //    decoded identically by view_from_words and view().
+        let mut cbv_slot = [0u32; 8];
+        let [ci, cgen] = constant_words(0x1234_5678_9AB0, 0x400).unwrap();
+        cbv_slot[0] = VIEW_TAG;
+        cbv_slot[1] = ci;
+        cbv_slot[2] = cgen;
+        let ptr = cbv_slot.as_ptr() as u64;
+        let read = read_words_transient(ptr);
+        assert_eq!(read, cbv_slot);
+        assert!(staged_record_from_words(read).is_none());
+        assert_eq!(view_from_words(read), Some(View::Constant(0x1234_5678_9AB0, 0x400)));
+        assert_eq!(view_from_words(read), view(ptr));
+
+        // 3) Regular non-CBV record preserves i, generation and all 5 carried words.
+        let srv_slot = [VIEW_TAG, 42, 7, 11, 22, 33, 44, 55];
+        let parsed = staged_record_from_words(read_words_transient(srv_slot.as_ptr() as u64)).unwrap();
+        assert_eq!(parsed.i, 42);
+        assert_eq!(parsed.generation, 7);
+        assert_eq!(parsed.carried, [11, 22, 33, 44, 55]);
     }
 }
