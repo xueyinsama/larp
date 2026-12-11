@@ -6430,6 +6430,25 @@ static FILL_LATE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic
 /// graphics heap read where they are, in the heap view
 /// (`crate::draw`'s `table_constants`).
 pub(crate) static CONSTANTS_IN_PLACE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Batches per-thread increments to [`CONSTANTS_IN_PLACE`] so recording
+/// threads do not bounce one shared cache line on every in-place table CBV.
+#[inline]
+pub(crate) fn count_constants_in_place() {
+    const FLUSH: u64 = 256;
+    thread_local! {
+        static LOCAL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    LOCAL.with(|c| {
+        let n = c.get() + 1;
+        if n >= FLUSH {
+            c.set(0);
+            CONSTANTS_IN_PLACE.fetch_add(n, Ordering::Relaxed);
+        } else {
+            c.set(n);
+        }
+    });
+}
 /// Constant views whose bytes are in a buffer on the card
 /// (`crate::draw` `table_constants`, `root_view`). Tables' views of what
 /// flights write: bound where they are, copied for not lying on 256 bytes,

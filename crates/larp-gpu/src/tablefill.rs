@@ -26,7 +26,7 @@
 //! (`State::table_lists`), which drops a draw that reads a table nothing
 //! described: there is no derivation from title memory to fall back on.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{
     AtomicU64, AtomicUsize,
     Ordering::{self, Relaxed},
@@ -113,10 +113,50 @@ pub(crate) fn unfilled(table: u64) -> Described {
     persistent().and_then(|p| p.at(table)).map_or(Described::None, Described::Persistent)
 }
 
+const LAYOUT_CACHE_SLOTS: usize = 128;
+
+struct CachedLayout {
+    layout: u64,
+    persistent: bool,
+    count: u32,
+    entries: Box<[u32]>,
+}
+
+impl Default for CachedLayout {
+    fn default() -> Self {
+        Self { layout: 0, persistent: false, count: 0, entries: Box::new([]) }
+    }
+}
+
+thread_local! {
+    /// Per-thread direct-mapped cache of decoded `rage_desc_table_layout`
+    /// entry lists. Title layouts are immutable for the lifetime of the
+    /// program/object, so caching avoids re-reading and decoding thousands of
+    /// layouts per frame from scattered title memory.
+    static LAYOUT_CACHE: RefCell<Box<[CachedLayout]>> =
+        RefCell::new((0..LAYOUT_CACHE_SLOTS).map(|_| CachedLayout::default()).collect::<Vec<_>>().into_boxed_slice());
+}
+
+#[inline]
+fn layout_cache_slot(layout: u64, persistent: bool) -> usize {
+    let h = (layout >> 3).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (((h >> 32) ^ h) as usize ^ usize::from(persistent)) & (LAYOUT_CACHE_SLOTS - 1)
+}
+
+#[cfg(test)]
+pub(crate) fn clear_layout_cache() {
+    LAYOUT_CACHE.with(|cache| {
+        for slot in cache.borrow_mut().iter_mut() {
+            slot.layout = 0;
+        }
+    });
+}
+
 /// The size in slots of the table `described` describes, with its entries
 /// put into `out` (each its index in the table, its class at
-/// [`CLASS_SHIFT`]), read from its layout now. None for no description or
-/// no layout. An entry at or past the table's size is left out (said once).
+/// [`CLASS_SHIFT`]), read from its layout now (or served from the per-thread
+/// layout cache). None for no description or no layout. An entry at or past
+/// the table's size is left out (said once).
 pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     let (layout, persistent) = match described {
         Described::None => return None,
@@ -126,6 +166,21 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     if layout == 0 {
         return None;
     }
+    let idx = layout_cache_slot(layout, persistent);
+    let hit = LAYOUT_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        let slot = &cache[idx];
+        if slot.layout == layout && slot.persistent == persistent {
+            out.extend_from_slice(&slot.entries);
+            Some(slot.count)
+        } else {
+            None
+        }
+    });
+    if let Some(count) = hit {
+        return Some(count);
+    }
+    let start = out.len();
     let byte = |at: u64| -> u32 {
         // SAFETY: a layout the title's fill or table object names, title
         // data that lives as long as the program or the object using it.
@@ -162,6 +217,15 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
             out.push(k | class << CLASS_SHIFT);
         }
     }
+    LAYOUT_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache[idx] = CachedLayout {
+            layout,
+            persistent,
+            count,
+            entries: Box::from(&out[start..]),
+        };
+    });
     Some(count)
 }
 
@@ -623,5 +687,52 @@ mod tests {
         }
 
         writer.join().expect("writer thread completed");
+    }
+
+    fn make_layout(count: u16, srv: u8, uav: u8, cbv: u8, slots: &[u16]) -> Vec<u8> {
+        let mut buf = vec![0u8; 24 + slots.len() * 4];
+        buf[8..10].copy_from_slice(&count.to_le_bytes());
+        buf[11] = srv;
+        buf[13] = uav;
+        buf[15] = cbv;
+        for (i, &k) in slots.iter().enumerate() {
+            let word = u32::from(k) << 16;
+            buf[24 + i * 4..24 + (i + 1) * 4].copy_from_slice(&word.to_le_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn transient_entries_decode_and_hit_tls_cache() {
+        clear_layout_cache();
+        let layout_a = make_layout(8, 2, 1, 2, &[1, 9, 3, 0, 5]);
+        let layout_b = make_layout(4, 1, 0, 1, &[2, 3]);
+        let ptr_a = layout_a.as_ptr() as u64;
+        let ptr_b = layout_b.as_ptr() as u64;
+
+        let expected_a = vec![
+            1 | (SRV << CLASS_SHIFT),
+            3 | (UAV << CLASS_SHIFT),
+            0 | (CBV << CLASS_SHIFT),
+            5 | (CBV << CLASS_SHIFT),
+        ];
+        let expected_b = vec![2 | (SRV << CLASS_SHIFT), 3 | (CBV << CLASS_SHIFT)];
+
+        let mut out = Vec::new();
+        assert_eq!(entries(Described::None, &mut out), None);
+        assert_eq!(entries(Described::Transient(0), &mut out), None);
+
+        assert_eq!(entries(Described::Transient(ptr_a), &mut out), Some(8));
+        assert_eq!(out, expected_a);
+
+        out.clear();
+        assert_eq!(entries(Described::Transient(ptr_a), &mut out), Some(8));
+        assert_eq!(out, expected_a);
+
+        out.clear();
+        assert_eq!(entries(Described::Transient(ptr_b), &mut out), Some(4));
+        assert_eq!(out, expected_b);
+
+        clear_layout_cache();
     }
 }

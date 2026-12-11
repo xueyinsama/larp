@@ -60,6 +60,9 @@ pub(crate) struct Shadow {
     host_shape: std::sync::OnceLock<(u64, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS)>,
     data: *mut u8,
     gpu: u64,
+    /// Cached `self.buffer.GetGPUVirtualAddress()` so bind hot paths compute
+    /// buffer offsets with a single subtraction instead of a COM virtual call.
+    buffer_gpu: u64,
     /// Where the title buffer starts and how long it is.
     start: u64,
     len: u64,
@@ -1932,8 +1935,16 @@ fn advance_whole_stamp(whole_at: &AtomicU64, frame: u64) -> bool {
 
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
+    #[inline]
     pub(crate) fn gpu(&self, address: u64) -> u64 {
         self.gpu + (address - self.start)
+    }
+
+    /// Byte offset of `address` from the start of `self.buffer` (cached at
+    /// creation, avoiding per-draw `ID3D12Resource::GetGPUVirtualAddress()`).
+    #[inline]
+    pub(crate) fn buffer_offset(&self, address: u64) -> u64 {
+        self.gpu(address) - self.buffer_gpu
     }
 
     /// The title memory the copy is of: its start and length.
@@ -2123,6 +2134,8 @@ impl Shadow {
     }
 
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
+        // SAFETY: `buffer` is a live D3D12 buffer resource.
+        let buffer_gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
@@ -2131,6 +2144,7 @@ impl Shadow {
             host_shape: std::sync::OnceLock::new(),
             data,
             gpu,
+            buffer_gpu,
             start,
             len,
             copied: Mutex::new(vec![0; pages as usize]),
